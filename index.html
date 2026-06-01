@@ -177,6 +177,17 @@ const LETTERS = ["A","B","C","D"];
 QUESTIONS.forEach((q,i)=>{ q.num = i+1; });   // sequential pool number 1..411
 const byId = id => QUESTIONS.find(q=>q.id===id);
 function markSeen(q){ if(!state.seen[q.id]){ state.seen[q.id]=true; save(); } }
+// Answer-order shuffling: produce a stable per-question remap of choices to display slots A-D.
+function shuffleChoices(q){
+  const order=LETTERS.slice();
+  for(let i=order.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[order[i],order[j]]=[order[j],order[i]];}
+  const choices={}; let answer="A";
+  order.forEach((orig,idx)=>{ const lab=LETTERS[idx]; choices[lab]=q.choices[orig]; if(orig===q.answer) answer=lab; });
+  return {choices, answer};   // choices keyed by display slot; answer = display slot holding the correct text
+}
+function buildShuf(ids){ const m={}; ids.forEach(id=>{ m[id]=shuffleChoices(byId(id)); }); return m; }
+// Return a question "view": original q, but with choices/answer overridden by the session shuffle if present.
+function viewQ(shuf, id){ const q=byId(id); return (shuf && shuf[id]) ? Object.assign({}, q, shuf[id]) : q; }
 const allGroups = [...new Set(QUESTIONS.map(q=>q.group))].sort();
 function recordAnswer(q, correct){
   const g = state.groupStats[q.group] || {correct:0,total:0};
@@ -236,7 +247,7 @@ function render(){
 
 /* ===== STUDY MODE (setup -> scored quiz -> results, plus free browse) ===== */
 let studyView="setup";              // "setup" | "browse" | "quiz" | "results"
-let studyCfg={method:"count", count:20, random:true, sub:"all", rFrom:1, rTo:10};
+let studyCfg={method:"count", count:20, random:true, shufAns:false, sub:"all", rFrom:1, rTo:10};
 let studyQuiz=null;                 // {ids, pos, picks:{}, graded:{}}
 let studyRevealed=false;            // for browse
 
@@ -292,8 +303,11 @@ function renderStudySetup(){
         <button id="mRange" class="${isCount?'':'on'}">By question range</button>
       </div>
       ${isCount?countBody:rangeBody}
-      <label class="fld" style="margin:14px 0">
-        <input type="checkbox" id="rand" ${studyCfg.random?'checked':''}> Shuffle order (random)
+      <label class="fld" style="margin:14px 0 8px">
+        <input type="checkbox" id="rand" ${studyCfg.random?'checked':''}> Shuffle question order
+      </label>
+      <label class="fld" style="margin:0 0 6px">
+        <input type="checkbox" id="randAns" ${studyCfg.shufAns?'checked':''}> Shuffle answer order (A–D)
       </label>
       <div class="btnrow">
         <button class="btn green" id="startStudy">Start session ▶</button>
@@ -323,6 +337,7 @@ function renderStudySetup(){
     upd();
   }
   document.getElementById("rand").onchange=e=>{studyCfg.random=e.target.checked;};
+  document.getElementById("randAns").onchange=e=>{studyCfg.shufAns=e.target.checked;};
   document.getElementById("startStudy").onclick=()=>startStudyQuiz();
   const ub=document.getElementById("unseenBtn");
   if(ub) ub.onclick=()=>startStudyQuiz({unseen:true});
@@ -346,11 +361,12 @@ function startStudyQuiz(opts){
     pool=pool.slice(0,n);
   }
   if(!pool.length){ alert("No questions in that selection."); return; }
-  studyQuiz={ ids:pool.map(q=>q.id), pos:0, attempts:{}, graded:{} };
+  const ids=pool.map(q=>q.id);
+  studyQuiz={ ids, pos:0, attempts:{}, graded:{}, shuf: studyCfg.shufAns?buildShuf(ids):null };
   studyView="quiz"; window.scrollTo(0,0); renderStudyQuiz();
 }
 function renderStudyQuiz(){
-  const sq=studyQuiz; const id=sq.ids[sq.pos]; const q=byId(id);
+  const sq=studyQuiz; const id=sq.ids[sq.pos]; const q=viewQ(sq.shuf,id);
   const attempts=sq.attempts[id]||[]; const graded=!!sq.graded[id];
   const firstWrong = attempts.length>0 && attempts[0]!==q.answer;     // missed on first try
   const retrying = firstWrong && !graded;                            // one wrong so far, second try available
@@ -424,10 +440,11 @@ function renderStudyResults(){
   const sq=studyQuiz;
   const done=sq.ids.filter(id=>sq.graded[id]);
   const firstPick=id=>(sq.attempts[id]||[])[0];
-  const correct=done.filter(id=>firstPick(id)===byId(id).answer).length;
+  const ans=id=>viewQ(sq.shuf,id).answer;   // answer in the (possibly shuffled) display order
+  const correct=done.filter(id=>firstPick(id)===ans(id)).length;
   const pct=done.length?Math.round(correct/done.length*100):0;
   const cls=pct>=80?'pass':pct>=60?'':'fail';
-  const missed=done.filter(id=>firstPick(id)!==byId(id).answer);   // wrong on first try
+  const missed=done.filter(id=>firstPick(id)!==ans(id));   // wrong on first try
   app.innerHTML=`
     <div class="card center">
       <div class="exam-score ${cls}">${pct}%</div>
@@ -438,7 +455,7 @@ function renderStudyResults(){
       </div>
     </div>
     <h3>${missed.length} missed on first try</h3>
-    ${missed.map(id=>{const q=byId(id); const sel=firstPick(id);
+    ${missed.map(id=>{const q=viewQ(sq.shuf,id); const sel=firstPick(id);
       return `<div class="card">${metaHTML(q)} ${figHTML(q)}
         <div class="qtext">${q.question}</div>
         ${choicesHTML(q,{revealed:true,selected:sel})}
@@ -551,13 +568,14 @@ function flashStatsBar(k,r){
 }
 
 /* ===== PRACTICE EXAM MODE ===== */
-let exam=null; // {questions:[{id,answer:null}], submitted:false}
+let exam=null; // {ids, answers, submitted, pos, shuf}
+let examShufAns=false;
 function genExam(){
   const qs = allGroups.map(g=>{
     const pool=QUESTIONS.filter(q=>q.group===g);
     return pool[Math.floor(Math.random()*pool.length)].id;
   });
-  exam={ ids:qs, answers:{}, submitted:false, pos:0 };
+  exam={ ids:qs, answers:{}, submitted:false, pos:0, shuf: examShufAns?buildShuf(qs):null };
 }
 function renderExam(){
   if(!exam){
@@ -565,16 +583,20 @@ function renderExam(){
     app.innerHTML=`<div class="card center">
       <h2 style="margin-top:0">Practice Exam</h2>
       <p class="muted">35 questions — one randomly drawn from each of the 35 groups, exactly like the real test. Passing score: <b>26 / 35</b>.</p>
+      <label class="fld" style="justify-content:center; margin-bottom:12px">
+        <input type="checkbox" id="examRandAns" ${examShufAns?'checked':''}> Shuffle answer order (A–D), like the real exam
+      </label>
       <button class="btn green" id="startExam">Start 35-question exam</button>
       ${last?`<p class="small muted">Last attempt: ${last.score}/${last.total} (${Math.round(last.score/last.total*100)}%) — ${last.score>=26?'<span class="pass">Pass</span>':'<span class="fail">Fail</span>'}</p>`:""}
     </div>${examHistoryHTML()}`;
+    const era=document.getElementById("examRandAns"); if(era) era.onchange=e=>{examShufAns=e.target.checked;};
     document.getElementById("startExam").onclick=()=>{genExam(); renderExam();};
     return;
   }
   if(exam.submitted){ renderExamResults(); return; }
   exam.pos=Math.max(0,Math.min(exam.pos||0,34));
   const answered=Object.keys(exam.answers).length;
-  const n=exam.pos; const id=exam.ids[n]; const q=byId(id); const sel=exam.answers[id];
+  const n=exam.pos; const id=exam.ids[n]; const q=viewQ(exam.shuf,id); const sel=exam.answers[id];
   const firstUnanswered=exam.ids.findIndex(x=>!exam.answers[x]);   // "where you left off"
   app.innerHTML=`
     <div class="toolbar">
@@ -615,16 +637,17 @@ function renderExam(){
   document.getElementById("submitExam").onclick=()=>{
     exam.submitted=true;
     let score=0;
-    exam.ids.forEach(x=>{ const qq=byId(x); const ok=exam.answers[x]===qq.answer; if(ok)score++; recordAnswer(qq,ok); markSeen(qq); });
+    exam.ids.forEach(x=>{ const qq=viewQ(exam.shuf,x); const ok=exam.answers[x]===qq.answer; if(ok)score++; recordAnswer(qq,ok); markSeen(qq); });
     state.examHistory.push({date:new Date().toISOString().slice(0,10), score, total:35});
     save(); window.scrollTo(0,0); renderExam();
   };
   document.getElementById("abandonExam").onclick=()=>{ if(answered===0||confirm("Cancel this exam? Your answers will be lost.")){ exam=null; renderExam(); } };
 }
 function renderExamResults(){
-  let score=0; exam.ids.forEach(id=>{ if(exam.answers[id]===byId(id).answer)score++; });
+  const ans=id=>viewQ(exam.shuf,id).answer;
+  let score=0; exam.ids.forEach(id=>{ if(exam.answers[id]===ans(id))score++; });
   const pass=score>=26;
-  const missed=exam.ids.filter(id=>exam.answers[id]!==byId(id).answer);
+  const missed=exam.ids.filter(id=>exam.answers[id]!==ans(id));
   app.innerHTML=`
     <div class="card center">
       <div class="exam-score ${pass?'pass':'fail'}">${score} / 35</div>
@@ -636,7 +659,7 @@ function renderExamResults(){
       </div>
     </div>
     <h3>${missed.length} missed</h3>
-    ${missed.map(id=>{ const q=byId(id); const sel=exam.answers[id];
+    ${missed.map(id=>{ const q=viewQ(exam.shuf,id); const sel=exam.answers[id];
       return `<div class="card">
         ${metaHTML(q)} ${figHTML(q)}
         <div class="qtext">${q.question}</div>
