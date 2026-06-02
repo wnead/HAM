@@ -376,7 +376,8 @@ function renderStudyQuiz(){
   const frontier=(()=>{const i=sq.ids.findIndex(x=>!sq.graded[x]); return i<0?sq.ids.length:i;})();   // first unanswered ("where you left off")
   let note;
   if(graded){
-    if(attempts[0]===q.answer) note=`<div class="reveal-note"><b>Correct!</b></div>`;
+    if(attempts.length===0) note=`<div class="reveal-note"><span style="color:var(--red)">Answer shown — marked incorrect.</span> Correct answer: <b>${q.answer}.</b> ${q.choices[q.answer]}</div>`;
+    else if(attempts[0]===q.answer) note=`<div class="reveal-note"><b>Correct!</b></div>`;
     else if(attempts.includes(q.answer)) note=`<div class="reveal-note"><b style="color:var(--yellow)">Got it on the second try.</b> The answer is <b>${q.answer}. </b>${q.choices[q.answer]}</div>`;
     else note=`<div class="reveal-note"><span style="color:var(--red)">Not quite.</span> Correct answer: <b>${q.answer}.</b> ${q.choices[q.answer]}</div>`;
   } else if(retrying){
@@ -403,7 +404,7 @@ function renderStudyQuiz(){
       ${graded?chapHTML(q):''}
       <div class="btnrow">
         <button class="btn secondary" id="qback" ${sq.pos===0?'disabled':''}>◀ Back</button>
-        ${graded?`<button class="btn green" id="qfwd">${last?'See results ▶':'Next ▶'}</button>`:''}
+        ${graded?`<button class="btn green" id="qfwd">${last?'See results ▶':'Next ▶'}</button>`:`<button class="btn secondary" id="qshow">Show answer</button>`}
         ${sq.pos<frontier?`<button class="btn" id="qresume">${frontier<sq.ids.length?`Back to current (#${byId(sq.ids[frontier]).num}) ⏭`:'See results ⏭'}</button>`:''}
       </div>
       <div class="bar"><span style="width:${(sq.pos+1)/sq.ids.length*100}%"></span></div>
@@ -420,6 +421,11 @@ function renderStudyQuiz(){
       if(sq.graded[id]) markSeen(q);
       renderStudyQuiz();
     });
+    document.getElementById("qshow").onclick=()=>{          // reveal without answering -> counts as incorrect
+      if(!sq.attempts[id]) sq.attempts[id]=[];
+      sq.graded[id]=true; recordAnswer(q,false); markSeen(q);
+      window.scrollTo(0,0); renderStudyQuiz();
+    };
   } else {
     document.getElementById("qfwd").onclick=()=>{
       if(last){ studyView="results"; window.scrollTo(0,0); renderStudyResults(); }
@@ -459,7 +465,7 @@ function renderStudyResults(){
       return `<div class="card">${metaHTML(q)} ${figHTML(q)}
         <div class="qtext">${q.question}</div>
         ${choicesHTML(q,{revealed:true,selected:sel})}
-        <div class="reveal-note">You first chose <b style="color:var(--red)">${sel}</b>. Correct: <b>${q.answer}.</b> ${q.choices[q.answer]}</div>
+        <div class="reveal-note">${sel?`You first chose <b style="color:var(--red)">${sel}</b>.`:`You revealed the answer without guessing.`} Correct: <b>${q.answer}.</b> ${q.choices[q.answer]}</div>
         ${chapHTML(q)}
       </div>`;}).join("") || '<div class="card center pass">Everything correct on the first try — nice work! 🎉</div>'}`;
   document.getElementById("again").onclick=()=>{ studyView="setup"; window.scrollTo(0,0); renderStudy(); };
@@ -577,6 +583,13 @@ function genExam(){
   });
   exam={ ids:qs, answers:{}, submitted:false, pos:0, shuf: examShufAns?buildShuf(qs):null };
 }
+function finishExam(){   // score the exam; any unanswered question counts as incorrect
+  exam.submitted=true;
+  let score=0;
+  exam.ids.forEach(x=>{ const qq=viewQ(exam.shuf,x); const ok=exam.answers[x]===qq.answer; if(ok)score++; recordAnswer(qq,ok); markSeen(qq); });
+  state.examHistory.push({date:new Date().toISOString().slice(0,10), score, total:35});
+  save(); window.scrollTo(0,0); renderExam();
+}
 function renderExam(){
   if(!exam){
     const last = state.examHistory[state.examHistory.length-1];
@@ -621,8 +634,9 @@ function renderExam(){
     </div>
     <div class="card center">
       <button class="btn green" id="submitExam" ${answered<35?'disabled':''}>Submit exam (${answered}/35)</button>
+      <button class="btn secondary" id="endExam">End exam now</button>
       <button class="btn secondary" id="abandonExam">Cancel</button>
-      ${answered<35?`<p class="small muted">${35-answered} unanswered. Use the number grid above to jump to any question.</p>`:'<p class="small muted">All answered — review with Back/grid, then submit.</p>'}
+      ${answered<35?`<p class="small muted">${35-answered} unanswered. Use the grid above to jump around, or <b>End exam now</b> to score early (blanks count as incorrect).</p>`:'<p class="small muted">All answered — review with Back/grid, then submit.</p>'}
     </div>`;
   app.querySelectorAll(".choices .choice").forEach(c=>{
     c.onclick=()=>{ exam.answers[id]=c.dataset.letter; renderExam(); };
@@ -634,12 +648,10 @@ function renderExam(){
   document.getElementById("exNext").onclick=()=>{ if(exam.pos<34){exam.pos++; window.scrollTo(0,0); renderExam();} };
   const er=document.getElementById("exResume");
   if(er) er.onclick=()=>{ exam.pos=firstUnanswered; window.scrollTo(0,0); renderExam(); };
-  document.getElementById("submitExam").onclick=()=>{
-    exam.submitted=true;
-    let score=0;
-    exam.ids.forEach(x=>{ const qq=viewQ(exam.shuf,x); const ok=exam.answers[x]===qq.answer; if(ok)score++; recordAnswer(qq,ok); markSeen(qq); });
-    state.examHistory.push({date:new Date().toISOString().slice(0,10), score, total:35});
-    save(); window.scrollTo(0,0); renderExam();
+  document.getElementById("submitExam").onclick=finishExam;
+  document.getElementById("endExam").onclick=()=>{
+    const u=35-answered;
+    if(u===0 || confirm(`End the exam now and score it? ${u} unanswered question${u>1?'s':''} will be marked incorrect.`)) finishExam();
   };
   document.getElementById("abandonExam").onclick=()=>{ if(answered===0||confirm("Cancel this exam? Your answers will be lost.")){ exam=null; renderExam(); } };
 }
